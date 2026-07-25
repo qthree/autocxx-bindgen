@@ -6,23 +6,24 @@ authors = [
     "Emilio Cobos Álvarez <emilio@crisal.io>",
     "Nick Fitzgerald <fitzgen@gmail.com>",
     "The Servo project developers",
+    "Adrian Taylor <ade@hohum.me.uk>",
 ]
-description = "Automatically generates Rust FFI bindings to C and C++ libraries."
+description = "Automatically generates Rust FFI bindings to C and C++ libraries. Version adjusted for autocxx."
 keywords = ["bindings", "ffi", "code-generation"]
 categories = ["external-ffi-bindings", "development-tools::ffi"]
 license = "BSD-3-Clause"
-name = "bindgen"
+name = "autocxx-bindgen"
 readme = "../README.md"
-repository = "https://github.com/rust-lang/rust-bindgen"
+repository = "https://github.com/adetaylor/rust-bindgen"
 documentation = "https://docs.rs/bindgen"
 homepage = "https://rust-lang.github.io/rust-bindgen/"
-version = "0.72.0"
+version = "0.73.0"
 build = "build.rs"
 rust-version.workspace = true
 edition.workspace = true
 
 [lib]
-name = "bindgen"
+name = "autocxx_bindgen"
 path = "lib.rs"
 
 [dependencies]

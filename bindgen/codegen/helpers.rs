@@ -86,6 +86,19 @@ pub(crate) fn blob(
     layout: Layout,
     ffi_safe: bool,
 ) -> syn::Type {
+    let inner_blob = blob_inner(ctx, layout, ffi_safe);
+    if ctx.options().use_opaque_newtype_wrapper {
+        syn::parse_quote! { __bindgen_marker_Opaque < #inner_blob > }
+    } else {
+        inner_blob
+    }
+}
+
+pub(crate) fn blob_inner(
+    ctx: &BindgenContext,
+    layout: Layout,
+    ffi_safe: bool,
+) -> syn::Type {
     let align = layout.align.max(1);
     // For alignments <= 4, it holds that the integer type of the same size aligns to that same
     // size. For bigger alignments that's not guaranteed, e.g. on x86 u64 is aligned to 4 bytes.
@@ -354,5 +367,22 @@ pub(crate) mod ast_ty {
                 quote! { #name }
             })
             .collect()
+    }
+}
+
+pub(crate) fn reference(
+    ty_ptr: syn::TypePtr,
+    is_rvalue: bool,
+    ctx: &BindgenContext,
+) -> syn::Type {
+    let ptr = syn::Type::Ptr(ty_ptr);
+    if ctx.options().use_reference_newtype_wrapper {
+        if is_rvalue {
+            syn::parse_quote! { __bindgen_marker_RValueReference < #ptr >}
+        } else {
+            syn::parse_quote! { __bindgen_marker_Reference < #ptr >}
+        }
+    } else {
+        ptr
     }
 }

@@ -1,6 +1,6 @@
 //! Intermediate representation for C/C++ functions and methods.
 
-use super::comp::MethodKind;
+use super::comp::{MethodKind, SpecialMemberKind};
 use super::context::{BindgenContext, TypeId};
 use super::dot::DotAttributes;
 use super::item::Item;
@@ -9,7 +9,9 @@ use super::ty::TypeKind;
 use crate::callbacks::{ItemInfo, ItemKind};
 use crate::clang::{self, ABIKind, Attribute};
 use crate::parse::{ClangSubItemParser, ParseError, ParseResult};
-use clang_sys::CXCallingConv;
+use clang_sys::{
+    CXCallingConv, CX_CXXAccessSpecifier, CX_CXXPrivate, CX_CXXProtected,
+};
 
 use quote::TokenStreamExt;
 use std::io;
@@ -70,6 +72,78 @@ pub(crate) enum Linkage {
     Internal,
 }
 
+/// C++ visibility.
+#[derive(Debug, Clone, Copy)]
+pub enum Visibility {
+    /// `public` visibility.
+    Public,
+    /// `protected` visibility.
+    Protected,
+    /// `private` visibility.
+    Private,
+}
+
+impl From<CX_CXXAccessSpecifier> for Visibility {
+    fn from(access_specifier: CX_CXXAccessSpecifier) -> Self {
+        if access_specifier == CX_CXXPrivate {
+            Visibility::Private
+        } else if access_specifier == CX_CXXProtected {
+            Visibility::Protected
+        } else {
+            Visibility::Public
+        }
+    }
+}
+
+/// Autocxx specialized function information
+#[derive(Debug)]
+pub(crate) struct AutocxxFuncInfo {
+    /// C++ Special member kind, if applicable
+    special_member: Option<SpecialMemberKind>,
+    /// Whether it is private
+    visibility: Visibility,
+    /// =delete
+    is_deleted: bool,
+    /// =default
+    is_defaulted: bool,
+}
+
+impl AutocxxFuncInfo {
+    fn new(
+        special_member: Option<SpecialMemberKind>,
+        visibility: Visibility,
+        is_deleted: bool,
+        is_defaulted: bool,
+    ) -> Self {
+        Self {
+            special_member,
+            visibility,
+            is_deleted,
+            is_defaulted,
+        }
+    }
+
+    /// Get this function's C++ special member kind.
+    pub fn special_member(&self) -> Option<SpecialMemberKind> {
+        self.special_member
+    }
+
+    /// Whether it is private
+    pub fn visibility(&self) -> Visibility {
+        self.visibility
+    }
+
+    /// Whether this is a function that's been deleted (=delete)
+    pub fn deleted_fn(&self) -> bool {
+        self.is_deleted
+    }
+
+    /// Whether this is a function that's been deleted (=default)
+    pub fn defaulted_fn(&self) -> bool {
+        self.is_defaulted
+    }
+}
+
 /// A function declaration, with a signature, arguments, and argument names.
 ///
 /// The argument names vector must be the same length as the ones in the
@@ -93,6 +167,9 @@ pub(crate) struct Function {
 
     /// The linkage of the function.
     linkage: Linkage,
+
+    /// Autocxx extension information
+    autocxx: AutocxxFuncInfo,
 }
 
 impl Function {
@@ -104,6 +181,7 @@ impl Function {
         signature: TypeId,
         kind: FunctionKind,
         linkage: Linkage,
+        autocxx: AutocxxFuncInfo,
     ) -> Self {
         Function {
             name,
@@ -112,6 +190,7 @@ impl Function {
             signature,
             kind,
             linkage,
+            autocxx,
         }
     }
 
@@ -143,6 +222,26 @@ impl Function {
     /// Get this function's linkage.
     pub(crate) fn linkage(&self) -> Linkage {
         self.linkage
+    }
+
+    /// Get this function's C++ special member kind.
+    pub fn special_member(&self) -> Option<SpecialMemberKind> {
+        self.autocxx.special_member()
+    }
+
+    /// Whether it is private
+    pub fn visibility(&self) -> Visibility {
+        self.autocxx.visibility()
+    }
+
+    /// Whether this is a function that's been deleted (=delete)
+    pub fn deleted_fn(&self) -> bool {
+        self.autocxx.deleted_fn()
+    }
+
+    /// Whether this is a function that's been deleted (=default)
+    pub fn defaulted_fn(&self) -> bool {
+        self.autocxx.defaulted_fn()
     }
 }
 
@@ -556,7 +655,7 @@ impl FunctionSig {
                     Item::builtin_type(TypeKind::Pointer(class), false, ctx);
                 args.insert(0, (Some("this".into()), ptr));
             } else if is_virtual {
-                let void = Item::builtin_type(TypeKind::Void, false, ctx);
+                let void = Item::builtin_type(TypeKind::Void, is_const, ctx);
                 let ptr =
                     Item::builtin_type(TypeKind::Pointer(void), false, ctx);
                 args.insert(0, (Some("this".into()), ptr));
@@ -735,6 +834,8 @@ impl ClangSubItemParser for Function {
             return Err(ParseError::Continue);
         }
 
+        let visibility = Visibility::from(cursor.access_specifier());
+
         let linkage = cursor.linkage();
         let linkage = match linkage {
             CXLinkage_External | CXLinkage_UniqueExternal => Linkage::External,
@@ -795,7 +896,32 @@ impl ClangSubItemParser for Function {
         }
         assert!(!name.is_empty(), "Empty function name.");
 
-        let mangled_name = cursor_mangling(context, &cursor);
+        let operator_suffix = name.strip_prefix("operator");
+        let special_member = if let Some(operator_suffix) = operator_suffix {
+            // We can't represent operatorxx functions as-is because
+            // they are not valid identifiers
+            if context.options().represent_cxx_operators {
+                let (new_name, special_member) = match operator_suffix {
+                    "=" => (
+                        "operator_equals",
+                        Some(SpecialMemberKind::AssignmentOperator),
+                    ),
+                    _ if clang::is_valid_identifier(&name) => {
+                        (name.as_str(), None)
+                    }
+                    _ => return Err(ParseError::Continue),
+                };
+                name = new_name.to_string();
+                special_member
+            } else {
+                // Without 'represent_cxx_operators' enabled, we will have already rejected
+                // troublesomely-named operators; any left over from this point are
+                // something like operator_information and are thus harmless.
+                None
+            }
+        } else {
+            None
+        };
 
         let link_name = context.options().last_callback(|callbacks| {
             callbacks.generated_link_name_override(ItemInfo {
@@ -804,13 +930,36 @@ impl ClangSubItemParser for Function {
             })
         });
 
+        let mangled_name = cursor_mangling(context, &cursor);
+
+        let special_member = special_member.or_else(|| {
+            if cursor.is_default_constructor() {
+                Some(SpecialMemberKind::DefaultConstructor)
+            } else if cursor.is_copy_constructor() {
+                Some(SpecialMemberKind::CopyConstructor)
+            } else if cursor.is_move_constructor() {
+                Some(SpecialMemberKind::MoveConstructor)
+            } else if cursor.kind() == CXCursor_Destructor {
+                Some(SpecialMemberKind::Destructor)
+            } else {
+                None
+            }
+        });
+
+        let autocxx_info = AutocxxFuncInfo::new(
+            special_member,
+            visibility,
+            cursor.is_deleted_function(),
+            cursor.is_defaulted_function(),
+        );
         let function = Self::new(
-            name.clone(),
+            name,
             mangled_name,
             link_name,
             sig,
             kind,
             linkage,
+            autocxx_info,
         );
 
         Ok(ParseResult::New(function, Some(cursor)))

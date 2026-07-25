@@ -21,8 +21,8 @@ use self::struct_layout::StructLayoutTracker;
 use super::BindgenOptions;
 
 use crate::callbacks::{
-    AttributeInfo, DeriveInfo, DiscoveredItem, DiscoveredItemId,
-    FieldAttributeInfo, FieldInfo, TypeKind as DeriveTypeKind,
+    AttributeInfo, DeriveInfo, DiscoveredItem, DiscoveredItemId, Explicitness,
+    FieldAttributeInfo, FieldInfo, ItemInfo, TypeKind as DeriveTypeKind,
 };
 use crate::codegen::error::Error;
 use crate::ir::analysis::{HasVtable, Sizedness};
@@ -492,7 +492,7 @@ impl WithImplicitTemplateParams for syn::Type {
             TypeKind::ObjCSel |
             TypeKind::TemplateInstantiation(..) => None,
             _ => {
-                let params = item.used_template_params(ctx);
+                let (params, _) = item.used_template_params(ctx);
                 if params.is_empty() {
                     None
                 } else {
@@ -653,6 +653,7 @@ impl CodeGenerator for Module {
                 .namespace_aware_canonical_path(ctx)
                 .join("::")
                 .into_boxed_str();
+
             if let Some(raw_lines) = ctx.options().module_lines.get(&path) {
                 for raw_line in raw_lines {
                     found_any = true;
@@ -661,6 +662,14 @@ impl CodeGenerator for Module {
                     );
                 }
             }
+            // For lines we add to all modules, don't modify `found_any`
+            // since we don't want to generate this module unless there's
+            // other stuff present.
+            result.extend(ctx.options().every_module_raw_lines.iter().map(
+                |raw_line| {
+                    proc_macro2::TokenStream::from_str(raw_line).unwrap()
+                },
+            ));
 
             codegen_self(result, &mut found_any);
         });
@@ -671,6 +680,19 @@ impl CodeGenerator for Module {
         }
 
         let name = item.canonical_name(ctx);
+
+        let parent_id = if item.id() == item.parent_id() {
+            None // root mod
+        } else {
+            utils::find_reportable_parent_mod(ctx, item)
+        };
+        utils::call_discovered_item_callback(ctx, item, || {
+            DiscoveredItem::Mod {
+                final_name: name.clone(),
+                parent_id,
+            }
+        });
+
         let ident = ctx.rust_ident(name);
         result.push(if item.id() == ctx.root_module() {
             quote! {
@@ -916,6 +938,7 @@ impl CodeGenerator for Type {
     ) {
         debug!("<Type as CodeGenerator>::codegen: item = {item:?}");
         debug_assert!(item.is_enabled_for_codegen(ctx));
+        let id = DiscoveredItemId::new(item.id().as_usize());
 
         match *self.kind() {
             TypeKind::Void |
@@ -1020,7 +1043,8 @@ impl CodeGenerator for Type {
                     return;
                 }
 
-                let mut outer_params = item.used_template_params(ctx);
+                let (mut outer_params, has_unused_template_args) =
+                    item.used_template_params(ctx);
 
                 let is_opaque = item.is_opaque(ctx, &());
                 let inner_rust_type = if is_opaque {
@@ -1074,6 +1098,17 @@ impl CodeGenerator for Type {
                 } else {
                     quote! {}
                 };
+                // We are handling (essentially) type X = Y;
+                // We want to denote only if X has unused template params, e.g.
+                // type X<A> = Y;
+                // We don't want to note whether Y has unused template params, e.g.
+                // type X = Y<B>
+                // because that information will be recorded against the definition of Y.
+                if has_unused_template_args {
+                    ctx.options().for_each_callback(|cb| {
+                        cb.denote_discards_template_param(id);
+                    })
+                }
 
                 let alias_style = item.alias_style(ctx);
 
@@ -1096,6 +1131,12 @@ impl CodeGenerator for Type {
                     result.push(tokens);
                     return;
                 }
+
+                utils::callback_with_cpp_name(
+                    ctx,
+                    item,
+                    item.original_name(ctx).as_ref().map(String::as_str),
+                );
 
                 tokens.append_all(match alias_style {
                     AliasVariation::TypeAlias => quote! {
@@ -2241,18 +2282,38 @@ impl CodeGenerator for CompInfo {
         debug!("<CompInfo as CodeGenerator>::codegen: item = {item:?}");
         debug_assert!(item.is_enabled_for_codegen(ctx));
 
-        // Don't output classes with template parameters that aren't types, and
-        // also don't output template specializations, neither total or partial.
-        if self.has_non_type_template_params() {
-            return;
-        }
-
         let ty = item.expect_type();
         let layout = ty.layout(ctx);
         let mut packed = self.is_packed(ctx, layout.as_ref());
 
         let canonical_name = item.canonical_name(ctx);
         let canonical_ident = ctx.rust_ident(&canonical_name);
+        let discovered_id = DiscoveredItemId::new(item.id().as_usize());
+
+        utils::call_discovered_item_callback(ctx, item, || match self.kind() {
+            CompKind::Struct => DiscoveredItem::Struct {
+                original_name: item
+                    .kind()
+                    .expect_type()
+                    .name()
+                    .map(String::from),
+                final_name: canonical_ident.to_string(),
+            },
+            CompKind::Union => DiscoveredItem::Union {
+                original_name: item
+                    .kind()
+                    .expect_type()
+                    .name()
+                    .map(String::from),
+                final_name: canonical_ident.to_string(),
+            },
+        });
+
+        // Don't output classes with template parameters that aren't types, and
+        // also don't output template specializations, neither total or partial.
+        if self.has_non_type_template_params() {
+            return;
+        }
 
         // Generate the vtable from the method list if appropriate.
         //
@@ -2283,7 +2344,9 @@ impl CodeGenerator for CompInfo {
 
         let mut generic_param_names = vec![];
 
-        for (idx, ty) in item.used_template_params(ctx).iter().enumerate() {
+        let (used_template_params, unused_template_params) =
+            item.used_template_params(ctx);
+        for (idx, ty) in used_template_params.iter().enumerate() {
             let param = ctx.resolve_type(*ty);
             let name = param.name().unwrap();
             let ident = ctx.rust_ident(name);
@@ -2548,6 +2611,24 @@ impl CodeGenerator for CompInfo {
         } else {
             attributes.push(attributes::repr("C"));
         }
+        if unused_template_params {
+            ctx.options().for_each_callback(|cb| {
+                cb.denote_discards_template_param(discovered_id)
+            });
+        }
+        ctx.options().for_each_callback(|cb| {
+            cb.denote_visibility(discovered_id, self.visibility())
+        });
+        utils::callback_with_source_location(
+            ctx,
+            discovered_id,
+            item.location(),
+        );
+        if let Some(layout) = layout {
+            ctx.options().for_each_callback(|cb| {
+                cb.denote_layout(discovered_id, &layout)
+            });
+        }
 
         // Ensure that the struct has the correct alignment even in presence of alignas and co.
         if let Some(explicit) = explicit_align {
@@ -2619,25 +2700,6 @@ impl CodeGenerator for CompInfo {
 
         let is_rust_union = is_union && struct_layout.is_rust_union();
 
-        utils::call_discovered_item_callback(ctx, item, || match self.kind() {
-            CompKind::Struct => DiscoveredItem::Struct {
-                original_name: item
-                    .kind()
-                    .expect_type()
-                    .name()
-                    .map(String::from),
-                final_name: canonical_ident.to_string(),
-            },
-            CompKind::Union => DiscoveredItem::Union {
-                original_name: item
-                    .kind()
-                    .expect_type()
-                    .name()
-                    .map(String::from),
-                final_name: canonical_ident.to_string(),
-            },
-        });
-
         // The custom derives callback may return a list of derive attributes;
         // add them to the end of the list.
         let custom_derives = ctx.options().all_callbacks(|cb| {
@@ -2656,6 +2718,12 @@ impl CodeGenerator for CompInfo {
         if !derives.is_empty() {
             attributes.push(attributes::derives(&derives));
         }
+
+        utils::callback_with_cpp_name(
+            ctx,
+            item,
+            item.original_name(ctx).as_ref().map(String::as_str),
+        );
 
         attributes.extend(
             item.annotations()
@@ -2833,7 +2901,6 @@ impl CodeGenerator for CompInfo {
             }
 
             let mut method_names = Default::default();
-            let discovered_id = DiscoveredItemId::new(item.id().as_usize());
             if ctx.options().codegen_config.methods() {
                 for method in self.methods() {
                     assert_ne!(method.kind(), MethodKind::Constructor);
@@ -3157,6 +3224,15 @@ impl Method {
             MethodKind::Destructor => "destruct".into(),
             _ => function.name().to_owned(),
         };
+
+        if let Some(nm) = ctx.options().last_callback(|callbacks| {
+            callbacks.generated_name_override(ItemInfo {
+                name: name.as_str(),
+                kind: crate::callbacks::ItemKind::Function,
+            })
+        }) {
+            name = nm;
+        }
 
         let TypeKind::Function(ref signature) =
             *signature_item.expect_type().kind()
@@ -3757,6 +3833,7 @@ impl CodeGenerator for Enum {
         let enum_ty = item.expect_type();
         let layout = enum_ty.layout(ctx);
         let variation = self.computed_enum_variation(ctx, item);
+        let id = DiscoveredItemId::new(item.id().as_usize());
 
         let repr_translated;
         let repr = match self.repr().map(|repr| ctx.resolve_type(repr)) {
@@ -3817,6 +3894,16 @@ impl CodeGenerator for Enum {
         };
 
         let mut attrs = vec![];
+
+        utils::callback_with_cpp_name(
+            ctx,
+            item,
+            item.original_name(ctx).as_ref().map(String::as_str),
+        );
+
+        ctx.options()
+            .for_each_callback(|cb| cb.denote_visibility(id, self.visibility));
+        utils::callback_with_source_location(ctx, id, item.location());
 
         if let Some(comment) = item.comment(ctx) {
             attrs.push(attributes::doc(&comment));
@@ -4481,11 +4568,11 @@ impl TryToRustTy for Type {
                     return Ok(void.to_ptr(/* is_const = */ false));
                 }
 
-                if item.is_opaque(ctx, &()) &&
-                    item.used_template_params(ctx)
-                        .into_iter()
-                        .any(|param| param.is_template_param(ctx, &()))
-                {
+                let (used_template_params, _) = item.used_template_params(ctx);
+                let has_used_template_params = used_template_params
+                    .into_iter()
+                    .any(|param| param.is_template_param(ctx, &()));
+                if item.is_opaque(ctx, &()) && has_used_template_params {
                     self.try_to_opaque(ctx, item)
                 } else if let Some(ty) = self
                     .name()
@@ -4507,7 +4594,7 @@ impl TryToRustTy for Type {
                 utils::build_path(item, ctx)
             }
             TypeKind::Opaque => self.try_to_opaque(ctx, item),
-            TypeKind::Pointer(inner) | TypeKind::Reference(inner) => {
+            TypeKind::Pointer(inner) | TypeKind::Reference(inner, _) => {
                 // Check that this type has the same size as the target's pointer type.
                 let size = self.get_layout(ctx, item).size;
                 if size != ctx.target_pointer_size() {
@@ -4530,7 +4617,7 @@ impl TryToRustTy for Type {
                 // Regardless if we can properly represent the inner type, we
                 // should always generate a proper pointer here, so use
                 // infallible conversion of the inner type.
-                let ty = inner
+                let inner_ty_ty = inner
                     .to_rust_ty_or_opaque(ctx, &())
                     .with_implicit_template_params(ctx, inner);
 
@@ -4538,15 +4625,31 @@ impl TryToRustTy for Type {
                 // represented in Rust.
                 if inner_ty.canonical_type(ctx).is_function() || is_objc_pointer
                 {
-                    Ok(ty)
+                    Ok(inner_ty_ty)
                 } else if ctx.options().generate_cxx_nonnull_references &&
-                    matches!(self.kind(), TypeKind::Reference(_))
+                    matches!(self.kind(), TypeKind::Reference(..))
                 {
                     // It's UB to pass null values in place of C++ references
                     let prefix = ctx.trait_prefix();
-                    Ok(syn::parse_quote! { ::#prefix::ptr::NonNull<#ty> })
+                    Ok(
+                        syn::parse_quote! { ::#prefix::ptr::NonNull<#inner_ty_ty> },
+                    )
                 } else {
-                    Ok(ty.to_ptr(is_const))
+                    let ty_ptr = inner_ty_ty.to_ptr(is_const);
+                    Ok(if let syn::Type::Ptr(ty_ptr_inside) = &ty_ptr {
+                        // It always should be Type::Ptr, but just in case
+                        if let TypeKind::Reference(_, rvalue) = self.kind() {
+                            helpers::reference(
+                                ty_ptr_inside.clone(),
+                                *rvalue,
+                                ctx,
+                            )
+                        } else {
+                            ty_ptr
+                        }
+                    } else {
+                        ty_ptr
+                    })
                 }
             }
             TypeKind::TypeParam => {
@@ -4639,11 +4742,12 @@ impl TryToRustTy for TemplateInstantiation {
             })
             .collect::<error::Result<Vec<_>>>()?;
 
-        Ok(if template_args.is_empty() {
+        let inner = if template_args.is_empty() {
             syn::parse_quote! { #ty }
         } else {
             syn::parse_quote! { #ty<#(#template_args),*> }
-        })
+        };
+        Ok(inner)
     }
 }
 
@@ -4695,6 +4799,7 @@ impl CodeGenerator for Function {
     ) -> Self::Return {
         debug!("<Function as CodeGenerator>::codegen: item = {item:?}");
         debug_assert!(item.is_enabled_for_codegen(ctx));
+        let id = DiscoveredItemId::new(item.id().as_usize());
 
         let is_internal = matches!(self.linkage(), Linkage::Internal);
 
@@ -4731,6 +4836,11 @@ impl CodeGenerator for Function {
             // might want to find out about them.
             return None;
         }
+
+        let is_virtual = matches!(
+            self.kind(),
+            FunctionKind::Method(MethodKind::Virtual { .. })
+        );
 
         let is_dynamic_function = match self.kind() {
             FunctionKind::Function => {
@@ -4783,6 +4893,27 @@ impl CodeGenerator for Function {
             attributes.push(attributes::doc(&comment));
         }
 
+        if is_pure_virtual {
+            ctx.options().for_each_callback(|cb| {
+                cb.denote_virtualness(
+                    id,
+                    crate::callbacks::Virtualness::PureVirtual,
+                )
+            });
+        } else if is_virtual {
+            ctx.options().for_each_callback(|cb| {
+                cb.denote_virtualness(
+                    id,
+                    crate::callbacks::Virtualness::Virtual,
+                )
+            });
+        }
+
+        ctx.options().for_each_callback(|cb| {
+            cb.denote_visibility(id, self.visibility())
+        });
+        utils::callback_with_source_location(ctx, id, item.location());
+
         let abi = match signature.abi(ctx, Some(name)) {
             Err(err) => {
                 if matches!(err, Error::UnsupportedAbi(_)) {
@@ -4816,6 +4947,22 @@ impl CodeGenerator for Function {
                 final_name: canonical_name.clone(),
             }
         });
+        utils::callback_with_cpp_name(ctx, item, Some(&self.name()));
+
+        if let Some(special_member_kind) = self.special_member() {
+            ctx.options().for_each_callback(|cb| {
+                cb.denote_special_member(id, special_member_kind)
+            });
+        }
+        if self.deleted_fn() {
+            ctx.options().for_each_callback(|cb| {
+                cb.denote_explicit(id, Explicitness::Deleted)
+            });
+        } else if self.defaulted_fn() {
+            ctx.options().for_each_callback(|cb| {
+                cb.denote_explicit(id, Explicitness::Defaulted)
+            });
+        }
 
         let link_name_attr = self.link_name().or_else(|| {
             let mangled_name = mangled_name.unwrap_or(name);
@@ -6114,5 +6261,74 @@ pub(crate) mod utils {
                 source_location.as_ref(),
             );
         });
+    }
+
+    pub(super) fn callback_with_source_location(
+        ctx: &BindgenContext,
+        id: DiscoveredItemId,
+        clang_location: Option<&crate::clang::SourceLocation>,
+    ) {
+        if let Some(clang_location) = clang_location {
+            // Convert from the clang SourceLocation to a callback-safe version.
+            let (file, line, col, byte_offset) = clang_location.location();
+            let file_name = file.name();
+            let location = crate::callbacks::SourceLocation {
+                line,
+                col,
+                byte_offset,
+                file_name,
+            };
+            ctx.options().for_each_callback(|cb| {
+                cb.denote_source_location(id, &location)
+            });
+        }
+    }
+
+    pub(super) fn callback_with_cpp_name(
+        ctx: &BindgenContext,
+        item: &Item,
+        original_name: Option<&str>,
+    ) {
+        ctx.options().for_each_callback(|cb| {
+            cb.denote_cpp_name(
+                DiscoveredItemId::new(item.id().as_usize()),
+                original_name,
+                find_reportable_parent_mod(ctx, item),
+            )
+        });
+    }
+
+    /// Identify a suitable parent, the details of which will have
+    /// been passed to `ParseCallbacks`. We don't inform `ParseCallbacks`
+    /// about everything - notably, not inline namespaces - and we always
+    /// want to ensure that the `parent_id`` we report in a couple of
+    /// callbacks always corresponds to a namespace/mod which we'll have
+    /// told the client about. This function hops back through the parent
+    /// chain until it finds a reportabl ID.
+    pub(super) fn find_reportable_parent_mod(
+        ctx: &BindgenContext,
+        item: &Item,
+    ) -> Option<DiscoveredItemId> {
+        let mut parent_item = ctx.resolve_item(item.parent_id());
+        while !is_reportable_module(&parent_item) {
+            let parent_id = parent_item.parent_id();
+            if parent_id == parent_item.id() {
+                return None;
+            }
+            parent_item = ctx.resolve_item(parent_id);
+        }
+        Some(DiscoveredItemId::new(parent_item.id().as_usize()))
+    }
+
+    /// For the sake of callbacks, we want to report full-fat namespaces
+    /// rather than inline namespaces or other layers of parentage such
+    /// as struct.
+    fn is_reportable_module(item: &Item) -> bool {
+        if item.is_module() {
+            let item_mod = item.as_module().unwrap();
+            !item_mod.is_inline()
+        } else {
+            false
+        }
     }
 }

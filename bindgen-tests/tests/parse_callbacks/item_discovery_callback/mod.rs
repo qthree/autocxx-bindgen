@@ -308,6 +308,8 @@ fn compare_item_info(
         DiscoveredItem::Variable { .. } => {
             compare_variable_info(&expected_item.item, &generated_item.0)
         }
+        // TODO
+        DiscoveredItem::Mod { .. } => true,
     };
 
     if is_a_match {

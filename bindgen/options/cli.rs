@@ -277,7 +277,7 @@ struct BindgenCommand {
     /// Avoid including doc comments in the output, see: <https://github.com/rust-lang/rust-bindgen/issues/426>
     #[arg(long)]
     no_doc_comments: bool,
-    /// Disable allowlisting types recursively. This will cause bindgen to emit Rust code that won't compile! See the `bindgen::Builder::allowlist_recursively` method's documentation for details.
+    /// Disable allowlisting types recursively. This will cause bindgen to emit Rust code that won't compile! See the `autocxx_bindgen::Builder::allowlist_recursively` method's documentation for details.
     #[arg(long)]
     no_recursive_allowlist: bool,
     /// Use extern crate instead of use for objc.
@@ -364,6 +364,9 @@ struct BindgenCommand {
     /// Add a raw line of Rust code at the beginning of output.
     #[arg(long)]
     raw_line: Vec<String>,
+    /// Add a raw line of Rust code at the beginning of each module.
+    #[arg(long)]
+    every_module_raw_line: Vec<String>,
     /// Add a RAW_LINE of Rust code to a given module with name MODULE_NAME.
     #[arg(long, number_of_values = 2, value_names = ["MODULE_NAME", "RAW_LINE"])]
     module_raw_line: Vec<String>,
@@ -651,6 +654,7 @@ where
         opaque_type,
         output,
         raw_line,
+        every_module_raw_line,
         module_raw_line,
         rust_target,
         rust_edition,
@@ -965,6 +969,7 @@ where
             block_extern_crate,
             opaque_type,
             raw_line,
+            every_module_raw_line,
             use_core => |b, _| b.use_core(),
             distrust_clang_mangling => |b, _| b.trust_clang_mangling(false),
             conservative_inline_namespaces => |b, _| b.conservative_inline_namespaces(),
@@ -993,6 +998,7 @@ where
             c_naming,
             explicit_padding,
             use_specific_virtual_function_receiver,
+            represent_cxx_operators,
             use_distinct_char16_t,
             represent_cxx_operators,
             vtable_generation,
